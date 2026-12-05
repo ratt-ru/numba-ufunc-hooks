@@ -1,6 +1,6 @@
 [project]
 name = "numba-ufunc-hooks"
-version = "0.0.1"
+version = "0.0.2"
 description = "Numba hooks to NumPy ufuncs"
 readme = "README.rst"
 authors = [
