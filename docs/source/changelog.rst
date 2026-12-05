@@ -3,6 +3,7 @@ Changelog
 
 X.Y.Z (DD-MM-YYYY)
 ------------------
+* Merge the test dependency group into dev (:pr:`9`)
 * Build with hatchling instead of uv_build (:pr:`8`)
 * ``np.fft.fft``, ``ifft``, ``rfft`` and ``irfft`` now take N-D arrays
   and transform along ``axis``, matching NumPy. Before this fix, input
