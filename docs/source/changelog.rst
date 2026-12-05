@@ -1,7 +1,7 @@
 Changelog
 =========
 
-X.Y.Z (DD-MM-YYYY)
+0.0.2 (05-12-2026)
 ------------------
 * Merge the test dependency group into dev (:pr:`9`)
 * Build with hatchling instead of uv_build (:pr:`8`)
