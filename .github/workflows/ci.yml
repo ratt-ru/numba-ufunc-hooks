@@ -59,7 +59,7 @@ jobs:
       - name: Install numba-ufunc-hooks
         run: |
           source .venv/bin/activate
-          pip install --group test .
+          pip install --group dev .
 
       - name: Pin NumPy ${{ matrix.numpy-version }}
         if: matrix.numpy-version != 'latest'
@@ -110,7 +110,7 @@ jobs:
       - name: Install numba-ufunc-hooks with nightly NumPy and dev Numba
         run: |
           source .venv/bin/activate
-          pip install --group test .
+          pip install --group dev .
           pip install --pre --upgrade --only-binary :all: \
             --extra-index-url https://pypi.anaconda.org/scientific-python-nightly-wheels/simple \
             --extra-index-url https://pypi.anaconda.org/numba/label/dev/simple \

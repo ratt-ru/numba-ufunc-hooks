@@ -22,8 +22,6 @@ packages = ["src/numba_ufunc_hooks"]
 [dependency-groups]
 dev = [
     "pre-commit>=4.5.1",
-    "tbump>=6.11.0",
-]
-test = [
     "pytest>=9.0.2",
+    "tbump>=6.11.0",
 ]
