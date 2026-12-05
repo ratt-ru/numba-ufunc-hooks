@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from typing import Dict, Tuple
 
 import llvmlite.binding as llvm
-import numba
 import numpy as np
 from llvmlite import ir
 from numba import types
@@ -173,6 +172,21 @@ def intrinsic_fft_factory(ufunc_name):
     """Generate intrinsics for calling each fft ufunc variant"""
 
     def _invoke_fft_ufunc(typingctx, a, factor, out):
+        """Transform ``a`` into ``out`` along their last axis.
+
+        Both are 1-D (one transform) or 2-D (one transform per row),
+        with any strides. ``out`` may be ``a`` itself."""
+        if not (
+            isinstance(a, types.Array)
+            and isinstance(out, types.Array)
+            and a.ndim == out.ndim
+            and a.ndim in (1, 2)
+        ):
+            raise TypingError(
+                f"{ufunc_name} intrinsic takes 1-D or 2-D arrays "
+                f"of equal dimension, got {a} and {out}"
+            )
+
         a_dtype = as_dtype(a.dtype)
         factor_dtype = as_dtype(factor)
         out_dtype = as_dtype(out.dtype)
@@ -246,28 +260,40 @@ def intrinsic_fft_factory(ufunc_name):
                 builder.gep(args_ptr, [TWO]),
             )
 
+            # The transform runs along the last axis. A 2-D array is a
+            # batch of transforms, one per row, all done in one call:
+            # fft_loop advances by the row strides between transforms
+            a_shape = cgutils.unpack_tuple(builder, a_struct.shape)
+            out_shape = cgutils.unpack_tuple(builder, out_struct.shape)
+            a_strides = cgutils.unpack_tuple(builder, a_struct.strides)
+            out_strides = cgutils.unpack_tuple(builder, out_struct.strides)
+
+            if a_type.ndim == 2:
+                n_outer = a_shape[0]
+                a_outer_step = a_strides[0]
+                out_outer_step = out_strides[0]
+            else:
+                # One transform, so the outer steps are never taken
+                n_outer = ONE
+                a_outer_step = ZERO
+                out_outer_step = ZERO
+
             # Allocate stack space for ufunc dimensions
             # (n_outer, nin, nout) in fft_loop
-            # (1, a.size, out.size)
             dims_ptr = builder.alloca(index_type, 3)
-            builder.store(ONE, builder.gep(dims_ptr, [ZERO]))
-            builder.store(a_struct.nitems, builder.gep(dims_ptr, [ONE]))
-            builder.store(out_struct.nitems, builder.gep(dims_ptr, [TWO]))
-
-            a_nbytes = builder.mul(a_struct.nitems, a_struct.itemsize)
-            out_nbytes = builder.mul(out_struct.nitems, out_struct.itemsize)
-            a_strides_0 = builder.extract_value(a_struct.strides, 0)
-            out_strides_0 = builder.extract_value(out_struct.strides, 0)
+            builder.store(n_outer, builder.gep(dims_ptr, [ZERO]))
+            builder.store(a_shape[-1], builder.gep(dims_ptr, [ONE]))
+            builder.store(out_shape[-1], builder.gep(dims_ptr, [TWO]))
 
             # Allocate stack space for ufunc steps
-            # (si, sf, so, step_in, step_out) in fft_loop
-            # (A.nbytes, 0, out.nbytes, A.strides[0], out.strides[0])
+            # (si, sf, so, step_in, step_out) in fft_loop.
+            # sf is 0 so that one factor serves every transform
             step_ptr = builder.alloca(index_type, 5)
-            builder.store(a_nbytes, builder.gep(step_ptr, [ZERO]))
+            builder.store(a_outer_step, builder.gep(step_ptr, [ZERO]))
             builder.store(ZERO, builder.gep(step_ptr, [ONE]))
-            builder.store(out_nbytes, builder.gep(step_ptr, [TWO]))
-            builder.store(a_strides_0, builder.gep(step_ptr, [THREE]))
-            builder.store(out_strides_0, builder.gep(step_ptr, [FOUR]))
+            builder.store(out_outer_step, builder.gep(step_ptr, [TWO]))
+            builder.store(a_strides[-1], builder.gep(step_ptr, [THREE]))
+            builder.store(out_strides[-1], builder.gep(step_ptr, [FOUR]))
 
             # Build LLVM function type matching PyUFuncGenericFunction:
             # void(char**, npy_intp*, npy_intp*, void*)
@@ -435,9 +461,59 @@ def raw_fft_overload(a, n, axis, is_real, is_forward, norm, out):
     else:
         OUT_DTYPE = REAL_DTYPE
 
+    # Transform along the last axis of 1-D or 2-D arrays,
+    # in a single call to the ufunc loop
+    @register_jitable
+    def transform_last_axis(a, factor, out, n):
+        if IS_REAL:
+            if IS_FORWARD:
+                if n % 2 == 0:
+                    rfft_even_intrinsic(a, factor, out)
+                else:
+                    rfft_odd_intrinsic(a, factor, out)
+            else:
+                irfft_intrinsic(a, factor, out)
+        else:
+            if IS_FORWARD:
+                fft_intrinsic(a, factor, out)
+            else:
+                ifft_intrinsic(a, factor, out)
+
+    NDIM = a.ndim
+
+    if NDIM <= 2:
+
+        @register_jitable
+        def transform(a, factor, out, n, axis):
+            if axis == NDIM - 1:
+                transform_last_axis(a, factor, out, n)
+            else:
+                # 2-D along axis 0: the transposed views
+                # are a batch of strided rows
+                transform_last_axis(a.T, factor, out.T, n)
+
+    else:
+
+        @register_jitable
+        def transform(a, factor, out, n, axis):
+            # Move the transform axis last, then transform each
+            # 2-D slice over the leading dimensions in one call
+            perm = a.shape
+            for i in range(NDIM - 1):
+                perm = tuple_setitem(perm, i, i if i < axis else i + 1)
+            perm = tuple_setitem(perm, NDIM - 1, axis)
+            a_t = a.transpose(perm)
+            out_t = out.transpose(perm)
+
+            for index in np.ndindex(a_t.shape[:-2]):
+                transform_last_axis(a_t[index], factor, out_t[index], n)
+
     def impl(a, n, axis, is_real, is_forward, norm, out):
         axis = normalize_axis_index(axis, a.ndim)
         n_actual = a.shape[axis] if IS_N_NONE else n
+
+        if n_actual < 1:
+            raise ValueError("Invalid number of FFT data points specified")
 
         # Determine the normalization factor
         if NORM_VALUE == "backward":
@@ -452,30 +528,15 @@ def raw_fft_overload(a, n, axis, is_real, is_forward, norm, out):
         n_out = n_actual // 2 + 1 if IS_RFFT else n_actual
 
         # Allocate or validate the output
+        out_shape = tuple_setitem(a.shape, axis, n_out)
+
         if IS_OUT_NONE:
-            new_shape = a.shape
-            for i, s in enumerate(numba.literal_unroll(a.shape)):
-                new_shape = tuple_setitem(new_shape, i, n_out if i == axis else s)
+            out = np.empty(shape=out_shape, dtype=OUT_DTYPE)
+        elif out.shape != out_shape:
+            raise ValueError("output array has incorrect shape")
 
-            out = np.empty(shape=new_shape, dtype=OUT_DTYPE)
-        else:
-            if a.ndim != out.ndim or a.shape[axis] != n_out:
-                raise ValueError("output array has incorrect shape")
-
-        # Invoke ufunc
-        if IS_REAL:
-            if IS_FORWARD:
-                if n_actual % 2 == 0:
-                    return rfft_even_intrinsic(a, factor, out)
-                else:
-                    return rfft_odd_intrinsic(a, factor, out)
-            else:
-                return irfft_intrinsic(a, factor, out)
-        else:
-            if IS_FORWARD:
-                return fft_intrinsic(a, factor, out)
-            else:
-                return ifft_intrinsic(a, factor, out)
+        transform(a, factor, out, n_actual, axis)
+        return out
 
     return impl
 
@@ -508,7 +569,7 @@ def rfft(a, n=None, axis=-1, norm="backward", out=None):
 def irfft(a, n=None, axis=-1, norm="backward", out=None):
     def impl(a, n=None, axis=-1, norm="backward", out=None):
         if n is None:
-            n = (a.shape[axis] - 1) * 2
+            n = (a.shape[normalize_axis_index(axis, a.ndim)] - 1) * 2
         return raw_fft_impl(a, n, axis, True, False, norm, out)
 
     return impl
