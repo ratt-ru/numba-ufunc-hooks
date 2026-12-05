@@ -17,6 +17,10 @@ allowing the following in a numba kernel
   def fn(a):
     return np.fft.fft(a)
 
+Like NumPy, they take arrays of any dimension and transform along ``axis``
+(by default the last). Every transform along that axis runs in a single
+call of NumPy's FFT loop.
+
 Troubleshooting
 ---------------
 
